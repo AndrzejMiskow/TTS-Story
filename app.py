@@ -49,7 +49,7 @@ from src.custom_voice_store import (
     replace_custom_voice,
     save_custom_voice,
 )
-from src.document_extractor import extract_text_from_file, get_supported_formats
+from src.document_extractor import extract_document_from_file, extract_text_from_file, get_supported_formats
 from src.gemini_processor import GeminiProcessor, GeminiProcessorError
 from src.local_llm_processor import (
     DEFAULT_LOCAL_LLM_BASE_URLS,
@@ -137,6 +137,7 @@ DEFAULT_CONFIG = {
     "sample_rate": 24000,
     "speed": 1.0,
     "output_format": "mp3",
+    "export_preset": "none",
     "output_bitrate_kbps": 128,
     "crossfade_duration": 0.1,
     "intro_silence_ms": 0,
@@ -235,6 +236,10 @@ DEFAULT_CONFIG = {
     "group_chunks_by_speaker": False,
     "cleanup_vram_after_job": False,
 }
+
+EXPORT_PRESET_NONE = "none"
+EXPORT_PRESET_AUDIOBOOKSHELF = "audiobookshelf"
+SUPPORTED_EXPORT_PRESETS = {EXPORT_PRESET_NONE, EXPORT_PRESET_AUDIOBOOKSHELF}
 
 POCKET_TTS_PRESET_VOICES = [
     "alba",
@@ -2798,6 +2803,15 @@ def estimate_total_chunks(
 def save_job_metadata(job_dir: Path, metadata: dict):
     """Persist metadata for generated outputs."""
     metadata_path = job_dir / JOB_METADATA_FILENAME
+    if metadata_path.exists():
+        try:
+            with open(metadata_path, 'r', encoding='utf-8') as f:
+                existing = json.load(f)
+            merged = dict(existing)
+            merged.update(metadata)
+            metadata = merged
+        except Exception:
+            pass
     with open(metadata_path, 'w', encoding='utf-8') as f:
         json.dump(metadata, f, indent=2)
     invalidate_library_cache()
@@ -2813,6 +2827,110 @@ def load_job_metadata(job_dir: Path):
         except Exception as err:
             logger.warning(f"Failed to load metadata from {metadata_path}: {err}")
     return None
+
+
+def _cover_extension_for_media_type(media_type: str) -> str:
+    normalized = (media_type or "").lower().strip()
+    if normalized == "image/png":
+        return ".png"
+    if normalized in {"image/webp"}:
+        return ".webp"
+    return ".jpg"
+
+
+def _persist_source_cover(job_dir: Path, source_metadata: Dict[str, Any]) -> Optional[Path]:
+    cover_b64 = (source_metadata.get("cover_base64") or "").strip()
+    if not cover_b64:
+        return None
+
+    suffix = _cover_extension_for_media_type(source_metadata.get("cover_media_type") or "")
+    cover_path = job_dir / f"cover{suffix}"
+    if cover_path.exists() and cover_path.stat().st_size > 0:
+        return cover_path
+
+    try:
+        cover_path.write_bytes(base64.b64decode(cover_b64))
+        return cover_path
+    except Exception as exc:
+        logger.warning("Failed to persist cover art for %s: %s", job_dir, exc)
+        return None
+
+
+def _normalize_export_preset(value: Any) -> str:
+    normalized = str(value or EXPORT_PRESET_NONE).strip().lower()
+    return normalized if normalized in SUPPORTED_EXPORT_PRESETS else EXPORT_PRESET_NONE
+
+
+def _build_audiobookshelf_export(job_dir: Path, metadata: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    source_metadata = metadata.get("source_metadata") or {}
+    title = (metadata.get("collection_title") or source_metadata.get("title") or "Untitled Book").strip()
+    author = (source_metadata.get("author") or "Unknown Author").strip()
+    format_name = (metadata.get("output_format") or "mp3").strip().lower()
+    export_root = job_dir / "exports" / EXPORT_PRESET_AUDIOBOOKSHELF / slugify_filename(author, "Unknown-Author") / slugify_filename(title, "Untitled-Book")
+    export_root.mkdir(parents=True, exist_ok=True)
+
+    exported_files: List[Dict[str, Any]] = []
+
+    def copy_asset(src: Path, dest_name: str, label: str) -> Optional[Dict[str, Any]]:
+        if not src.exists() or not src.is_file():
+            return None
+        dest_path = export_root / dest_name
+        shutil.copy2(src, dest_path)
+        rel_path = dest_path.relative_to(job_dir).as_posix()
+        return {
+            "kind": label,
+            "path": rel_path,
+            "name": dest_path.name,
+        }
+
+    full_story = metadata.get("full_story") or {}
+    full_story_rel = full_story.get("relative_path")
+    if full_story_rel:
+        source_path = job_dir / Path(full_story_rel)
+        exported = copy_asset(source_path, f"{slugify_filename(title, 'book')}.{format_name}", "full_story")
+        if exported:
+            exported_files.append(exported)
+
+    if not exported_files:
+        for idx, chapter in enumerate(metadata.get("chapters") or [], start=1):
+            rel = chapter.get("relative_path")
+            if not rel:
+                continue
+            source_path = job_dir / Path(rel)
+            chapter_title = (chapter.get("title") or f"Chapter {idx}").strip()
+            dest_name = f"{idx:02d} - {slugify_filename(chapter_title, f'chapter-{idx:02d}')}.{format_name}"
+            exported = copy_asset(source_path, dest_name, "chapter")
+            if exported:
+                exported["title"] = chapter_title
+                exported_files.append(exported)
+
+    cover_rel = metadata.get("cover_relative_path")
+    if cover_rel:
+        cover_path = job_dir / Path(cover_rel)
+        cover_ext = cover_path.suffix.lower() or ".jpg"
+        exported = copy_asset(cover_path, f"cover{cover_ext}", "cover")
+        if exported:
+            exported_files.append(exported)
+
+    if not exported_files:
+        return None
+
+    return {
+        "preset": EXPORT_PRESET_AUDIOBOOKSHELF,
+        "root": export_root.relative_to(job_dir).as_posix(),
+        "files": exported_files,
+    }
+
+
+def _apply_export_preset(job_dir: Path, metadata: Dict[str, Any]) -> Dict[str, Any]:
+    preset = _normalize_export_preset(metadata.get("export_preset"))
+    if preset == EXPORT_PRESET_AUDIOBOOKSHELF:
+        export_info = _build_audiobookshelf_export(job_dir, metadata)
+        if export_info:
+            exports = dict(metadata.get("exports") or {})
+            exports[preset] = export_info
+            metadata["exports"] = exports
+    return metadata
 
 
 def handle_remove_readonly(func, path, exc_info):
@@ -2926,6 +3044,7 @@ def process_audio_job(job_data):
     generate_full_story = job_data.get('generate_full_story', False)
     custom_heading = job_data.get('custom_heading')
     word_replacements = job_data.get('word_replacements') or []
+    source_metadata = job_data.get('source_metadata') or {}
     job_log = None
     _job_log_handler = None
 
@@ -2939,6 +3058,7 @@ def process_audio_job(job_data):
         processor = _create_text_processor_for_engine(config.get("tts_engine"), config["chunk_size"], config)
         job_dir = OUTPUT_DIR / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
+        cover_asset_path = _persist_source_cover(job_dir, source_metadata)
 
         # Per-job file logger — writes job.log inside the job output directory.
         _job_log_path = job_dir / "job.log"
@@ -3143,6 +3263,7 @@ def process_audio_job(job_data):
             bitrate_kbps=int(config.get('output_bitrate_kbps') or 0)
         )
         chapter_outputs = []
+        full_story_source_files: List[Dict[str, str]] = []
         full_story_entry = None
         all_full_story_chunks = [] if (split_by_chapter and generate_full_story) else None
         chunk_dirs_to_cleanup = []
@@ -3613,6 +3734,10 @@ def process_audio_job(job_data):
                                 "file_url": f"/static/audio/{job_id}/{relative_path.as_posix()}",
                                 "relative_path": relative_path.as_posix()
                             })
+                            full_story_source_files.append({
+                                "title": book.get("title") or f"Book {book_idx}",
+                                "path": str(output_path),
+                            })
                 else:
                     if not review_mode:
                         post_total = total_chunks * (2 if generate_full_story else 1)
@@ -3700,6 +3825,10 @@ def process_audio_job(job_data):
                                 "file_url": f"/static/audio/{job_id}/{relative_path.as_posix()}",
                                 "relative_path": relative_path.as_posix()
                             })
+                            full_story_source_files.append({
+                                "title": chapter['title'] or f"Chapter {idx}",
+                                "path": str(output_path),
+                            })
             else:
                 if not review_mode:
                     init_post_process(total_chunks)
@@ -3760,17 +3889,25 @@ def process_audio_job(job_data):
         if all_full_story_chunks and not review_mode:
             full_story_name = f"full_story.{output_format}"
             full_story_path = job_dir / full_story_name
+            use_chapter_markers = output_format == "m4b" and len(full_story_source_files) > 1
+            full_story_inputs = [entry["path"] for entry in full_story_source_files] if use_chapter_markers else all_full_story_chunks
+            full_story_chapters = [{"title": entry["title"]} for entry in full_story_source_files] if use_chapter_markers else None
             merger.merge_wav_files(
-                input_files=all_full_story_chunks,
+                input_files=full_story_inputs,
                 output_path=str(full_story_path),
                 format=output_format,
-                progress_callback=lambda ratio, offset=merge_chunk_offset, count=len(all_full_story_chunks): (
+                title=(source_metadata.get("title") or "").strip() or None,
+                artist=(source_metadata.get("author") or "").strip() or None,
+                album=(source_metadata.get("title") or "").strip() or None,
+                cover_path=str(cover_asset_path) if cover_asset_path else None,
+                chapters=full_story_chapters,
+                progress_callback=lambda ratio, offset=merge_chunk_offset, count=len(full_story_inputs): (
                     update_post_process_progress(offset, count, ratio)
                 ),
             )
             update_progress()
-            update_post_process(len(all_full_story_chunks))
-            merge_chunk_offset += len(all_full_story_chunks)
+            update_post_process(len(full_story_inputs))
+            merge_chunk_offset += len(full_story_inputs)
 
             for chunk_dir in chunk_dirs_to_cleanup:
                 if chunk_dir.exists():
@@ -3833,10 +3970,14 @@ def process_audio_job(job_data):
             "book_count": book_count,
             "books": chapter_outputs if book_mode else [],
             "full_story": full_story_entry,
+            "export_preset": _normalize_export_preset(config.get('export_preset')),
             "intro_silence_ms": int(max(0, config.get('intro_silence_ms', 0) or 0)),
             "inter_chunk_silence_ms": int(max(0, config.get('inter_chunk_silence_ms', 0) or 0)),
+            "source_metadata": source_metadata,
+            "cover_relative_path": os.path.relpath(cover_asset_path, job_dir) if cover_asset_path else None,
         }
-        save_job_metadata(job_dir, metadata)
+        metadata = _apply_export_preset(job_dir, metadata)
+        save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
         
         # Compute timing metrics from chunk completion timestamps
         job_end_time = datetime.now()
@@ -5690,7 +5831,7 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         "intro_silence_ms": int(max(0, merge_options.get("intro_silence_ms") or 0)),
         "inter_chunk_silence_ms": int(max(0, merge_options.get("inter_chunk_silence_ms") or 0)),
     }
-    save_job_metadata(job_dir, metadata)
+    save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
 
     invalidate_library_cache()
 
@@ -6513,7 +6654,7 @@ def update_library_title(job_id: str):
 
     metadata = load_job_metadata(job_dir) or {}
     metadata["collection_title"] = title
-    save_job_metadata(job_dir, metadata)
+    save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
 
     return jsonify({"success": True, "title": title})
 
@@ -6904,6 +7045,8 @@ def generate_audio():
         generate_full_story = bool(data.get('generate_full_story', False)) and split_by_chapter
         custom_heading = data.get('custom_heading')
         requested_format = (data.get('output_format') or '').strip().lower()
+        requested_export_preset = _normalize_export_preset(data.get('export_preset'))
+        source_metadata = data.get('source_metadata') if isinstance(data.get('source_metadata'), dict) else {}
         requested_bitrate = data.get('output_bitrate_kbps')
         requested_engine = (data.get('tts_engine') or '').strip().lower()
         engine_options = data.get('engine_options') if isinstance(data.get('engine_options'), dict) else None
@@ -6920,7 +7063,7 @@ def generate_audio():
                 "error": "No text provided"
             }), 400
 
-        allowed_formats = {"mp3", "wav", "ogg"}
+        allowed_formats = {"mp3", "wav", "ogg", "m4a", "m4b"}
         if requested_format and requested_format not in allowed_formats:
             return jsonify({
                 "success": False,
@@ -6958,6 +7101,8 @@ def generate_audio():
         _apply_engine_option_overrides(config, active_engine, engine_options)
         if requested_format:
             config['output_format'] = requested_format
+        if requested_export_preset:
+            config['export_preset'] = requested_export_preset
         if requested_bitrate:
             config['output_bitrate_kbps'] = requested_bitrate
 
@@ -7016,8 +7161,10 @@ def generate_audio():
                 "speakers": speakers,
                 "regen_tasks": {},
                 "engine": config.get("tts_engine"),
+                "export_preset": config.get("export_preset"),
                 "resume_from_chunk_index": 0,
                 "word_replacements": word_replacements,
+                "source_metadata": source_metadata,
             }
             jobs[job_id]["job_payload"] = _build_job_payload(job_id, text, jobs[job_id])
         
@@ -7034,8 +7181,10 @@ def generate_audio():
             "merge_options": merge_options,
             "job_dir": job_dir,
             "custom_heading": custom_heading,
+            "export_preset": config.get("export_preset"),
             "resume_from_chunk_index": 0,
             "word_replacements": word_replacements,
+            "source_metadata": source_metadata,
         }
 
         _persist_job_state(job_id, force=True)
@@ -7052,6 +7201,8 @@ def generate_audio():
                 except Exception:
                     pass
             _existing_meta["word_replacements"] = word_replacements
+            if source_metadata:
+                _existing_meta["source_metadata"] = source_metadata
             _existing_meta.setdefault("job_id", job_id)
             _existing_meta.setdefault("created_at", jobs[job_id]["created_at"])
             with _meta_path.open("w", encoding="utf-8") as _f:
@@ -7126,7 +7277,7 @@ def download_audio(job_id):
                         output_format = candidate.suffix.lstrip('.')
 
         if file_path is None:
-            for ext in [output_format, 'mp3', 'wav', 'ogg']:
+            for ext in [output_format, 'mp3', 'wav', 'ogg', 'm4a', 'm4b']:
                 test_path = job_dir / f"output.{ext}"
                 if test_path.exists():
                     file_path = test_path
@@ -7853,7 +8004,7 @@ def _update_metadata_chapter(job_id: str, job_dir: Path, chapter_entry: Dict[str
     metadata["chapter_count"] = len(chapters)
     if chapter_entry.get("format") and not metadata.get("output_format"):
         metadata["output_format"] = chapter_entry.get("format")
-    save_job_metadata(job_dir, metadata)
+    save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
 
 
 def _update_metadata_full_story(job_id: str, job_dir: Path, full_story_entry: Dict[str, Any]) -> None:
@@ -7861,7 +8012,7 @@ def _update_metadata_full_story(job_id: str, job_dir: Path, full_story_entry: Di
     metadata["full_story"] = full_story_entry
     if full_story_entry.get("format") and not metadata.get("output_format"):
         metadata["output_format"] = full_story_entry.get("format")
-    save_job_metadata(job_dir, metadata)
+    save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
 
 
 def _remove_existing_output(file_path: Path) -> None:
@@ -8184,7 +8335,7 @@ def _rebuild_review_manifest_from_chunks(job_id: str, job_dir: Path, force_rebui
         "book_count": 0,
         "full_story": full_story_entry,
     })
-    save_job_metadata(job_dir, metadata)
+    save_job_metadata(job_dir, _apply_export_preset(job_dir, metadata))
 
     return {
         "chapters": chapter_outputs,
@@ -8794,7 +8945,9 @@ def extract_document_text():
     
     try:
         file_content = file.read()
-        text, format_name = extract_text_from_file(filename, file_content)
+        extracted = extract_document_from_file(filename, file_content)
+        text = extracted.get("text") or ""
+        format_name = extracted.get("format") or "Unknown"
         
         if not text.strip():
             return jsonify({
@@ -8809,6 +8962,8 @@ def extract_document_text():
             "filename": filename,
             "char_count": len(text),
             "word_count": len(text.split()),
+            "sections": extracted.get("sections") or [],
+            "metadata": extracted.get("metadata") or {},
         })
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
+from shutil import which
 from typing import List, Optional
 
 import requests
@@ -67,10 +70,10 @@ class LocalLLMProcessor:
             raise LocalLLMProcessorError("Prompt must not be empty")
 
         if self.provider == LLM_PROVIDER_LMSTUDIO:
-            return self._generate_openai_compatible(prompt)
+            return self._post_process_generated_text(self._generate_openai_compatible(prompt), prompt)
 
         if self.provider == LLM_PROVIDER_OLLAMA:
-            return self._generate_ollama(prompt)
+            return self._post_process_generated_text(self._generate_ollama(prompt), prompt)
 
         raise LocalLLMProcessorError(f"Unsupported local LLM provider: {self.provider}")
 
@@ -222,18 +225,128 @@ class LocalLLMProcessor:
         try:
             response = requests.post(url, json=payload, timeout=self.timeout)
         except Exception as exc:
-            logging.error("Ollama request failed: %s", exc, exc_info=True)
-            raise LocalLLMProcessorError(f"Ollama request failed: {exc}") from exc
+            logging.warning("Ollama HTTP request failed, trying CLI fallback: %s", exc)
+            return self._generate_ollama_cli(prompt, original_error=exc)
 
         if response.status_code >= 400:
-            raise LocalLLMProcessorError(
-                f"Ollama error ({response.status_code}): {response.text.strip()}"
+            logging.warning(
+                "Ollama HTTP error %s, trying CLI fallback: %s",
+                response.status_code,
+                response.text.strip(),
             )
+            return self._generate_ollama_cli(prompt, original_error=RuntimeError(response.text.strip()))
 
         data = response.json()
         message = data.get("message") or {}
         content = message.get("content")
         if not content:
-            raise LocalLLMProcessorError("Ollama response did not contain any text")
+            return self._generate_ollama_cli(prompt, original_error=RuntimeError("Ollama response did not contain any text"))
 
         return str(content).strip()
+
+    def _generate_ollama_cli(self, prompt: str, original_error: Optional[Exception] = None) -> str:
+        ollama_path = which("ollama")
+        if not ollama_path:
+            message = "Ollama CLI is not installed or not on PATH"
+            if original_error is not None:
+                message = f"{message}; HTTP fallback also failed: {original_error}"
+            raise LocalLLMProcessorError(message)
+
+        cmd = [
+            ollama_path,
+            "run",
+            self.model_name,
+            "--think",
+            "false",
+            "--hidethinking",
+            "--nowordwrap",
+            prompt,
+        ]
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=max(int(self.timeout) * 3, 60),
+            )
+        except Exception as exc:
+            message = f"Ollama CLI request failed: {exc}"
+            if original_error is not None:
+                message = f"{message}; HTTP fallback also failed: {original_error}"
+            raise LocalLLMProcessorError(message) from exc
+
+        raw_output = (result.stdout or "") + (result.stderr or "")
+        cleaned_output = self._strip_ollama_cli_noise(raw_output)
+        if result.returncode != 0 and not cleaned_output:
+            message = f"Ollama CLI exited with code {result.returncode}"
+            if original_error is not None:
+                message = f"{message}; HTTP fallback also failed: {original_error}"
+            raise LocalLLMProcessorError(message)
+
+        if not cleaned_output:
+            message = "Ollama CLI did not return any text"
+            if original_error is not None:
+                message = f"{message}; HTTP fallback also failed: {original_error}"
+            raise LocalLLMProcessorError(message)
+
+        return cleaned_output
+
+    @staticmethod
+    def _strip_ollama_cli_noise(output: str) -> str:
+        text = output or ""
+        text = text.replace("\x00", "")
+        text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+        text = re.sub(r"[\u2800-\u28ff]", "", text)
+        text = text.replace("\r", "\n")
+        lines = [line.strip() for line in text.splitlines()]
+        filtered = []
+        for line in lines:
+            if not line:
+                continue
+            lower = line.lower()
+            if lower in {"thinking...", "thinking", "process:", "at line:1 char:1"}:
+                continue
+            if lower.startswith("+") or lower.startswith("categoryinfo") or lower.startswith("fullyqualifiederrorid"):
+                continue
+            filtered.append(line)
+        return "\n".join(filtered).strip()
+
+    @classmethod
+    def _post_process_generated_text(cls, text: str, prompt: str) -> str:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return cleaned
+
+        section_title = cls._extract_section_title(prompt)
+        if section_title:
+            cleaned = cls._strip_leading_section_labels(cleaned, section_title)
+
+        cleaned = re.sub(r"^Section\s+title:\s*.+?(?:\n\s*)+", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"^(?:Cleaned\s+text|Cleaned\s+excerpt|Output|Result)\s*:\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^```(?:text)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def _extract_section_title(prompt: str) -> Optional[str]:
+        match = re.search(r"Section title:\s*(.+)", prompt or "", flags=re.IGNORECASE)
+        if not match:
+            return None
+        return match.group(1).strip()
+
+    @staticmethod
+    def _strip_leading_section_labels(text: str, section_title: str) -> str:
+        title = re.escape(section_title.strip())
+        cleaned = text.strip()
+        patterns = [
+            rf"^Section\s+title:\s*{title}\s*\n+",
+            rf"^{title}\s*:\s*",
+            rf"^{title}\s*\n+",
+        ]
+        for pattern in patterns:
+            cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+        return cleaned.strip()

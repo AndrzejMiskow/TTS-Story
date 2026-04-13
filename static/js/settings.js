@@ -620,6 +620,7 @@ function applySettings(settings) {
     // Default output format / bitrate
     const defaultFormat = (settings.output_format || 'mp3').toLowerCase();
     setElementValue('settings-output-format', defaultFormat, 'mp3');
+    setElementValue('settings-export-preset', settings.export_preset || 'none', 'none');
     const defaultBitrateValue = settings.output_bitrate_kbps ?? 128;
     setElementValue('settings-output-bitrate', String(defaultBitrateValue), '128');
     updateSettingsBitrateState();
@@ -1015,6 +1016,7 @@ async function saveSettings() {
         kokoro_chunk_size: parseInt(document.getElementById('kokoro-chunk-size')?.value, 10) || 500,
         speed: parseFloat(document.getElementById('speed').value),
         output_format: defaultFormat,
+        export_preset: document.getElementById('settings-export-preset')?.value || 'none',
         crossfade_duration: parseFloat(document.getElementById('crossfade').value),
         intro_silence_ms: parseSilenceInput('intro-silence'),
         inter_chunk_silence_ms: parseSilenceInput('inter-silence'),

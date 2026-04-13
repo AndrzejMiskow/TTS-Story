@@ -3,12 +3,17 @@ Audio Merger - Combines audio chunks into single file
 """
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional
-from pydub import AudioSegment
+from typing import Callable, Dict, List, Optional
 import soundfile as sf
 import numpy as np
+
+try:
+    from pydub import AudioSegment
+except ImportError:  # pragma: no cover - optional at runtime
+    AudioSegment = None
 
 # Configure pydub to find ffmpeg - prioritize Pinokio/conda paths over system
 def _find_ffmpeg():
@@ -48,15 +53,15 @@ def _find_ffmpeg():
             return str(p)
     
     # Fall back to system PATH
-    from pydub.utils import which
-    system_ffmpeg = which("ffmpeg")
+    import shutil
+    system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         print(f"[audio_merger] Using system ffmpeg: {system_ffmpeg}")
     return system_ffmpeg
 
 # Set ffmpeg path for pydub at module load
 _ffmpeg_path = _find_ffmpeg()
-if _ffmpeg_path:
+if _ffmpeg_path and AudioSegment is not None:
     AudioSegment.converter = _ffmpeg_path
     # Also set ffprobe path
     ffprobe_path = _ffmpeg_path.replace("ffmpeg", "ffprobe")
@@ -95,6 +100,11 @@ class AudioMerger:
         output_path: str,
         format: str = "mp3",
         cleanup_chunks: bool = True,
+        title: Optional[str] = None,
+        artist: Optional[str] = None,
+        album: Optional[str] = None,
+        cover_path: Optional[str] = None,
+        chapters: Optional[List[Dict[str, str]]] = None,
         progress_callback: Optional[Callable[[float], None]] = None,
     ) -> str:
         """
@@ -166,7 +176,17 @@ class AudioMerger:
             expanded_files = interleaved
 
         try:
-            if not self._merge_with_ffmpeg(expanded_files, output_path, format, progress_callback):
+            if not self._merge_with_ffmpeg(
+                expanded_files,
+                output_path,
+                format,
+                title=title,
+                artist=artist,
+                album=album,
+                cover_path=cover_path,
+                chapters=chapters,
+                progress_callback=progress_callback,
+            ):
                 raise RuntimeError("ffmpeg merge failed; ensure ffmpeg is installed and accessible")
 
             output_size = output_path.stat().st_size if output_path.exists() else 0
@@ -195,6 +215,11 @@ class AudioMerger:
         input_files: List[str],
         output_path: str,
         format: str,
+        title: Optional[str] = None,
+        artist: Optional[str] = None,
+        album: Optional[str] = None,
+        cover_path: Optional[str] = None,
+        chapters: Optional[List[Dict[str, str]]] = None,
         progress_callback: Optional[Callable[[float], None]] = None,
     ) -> bool:
         ffmpeg_path = _find_ffmpeg()
@@ -206,10 +231,11 @@ class AudioMerger:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         list_file = output_path.with_suffix(".concat.txt")
+        metadata_file = output_path.with_suffix(".ffmetadata.txt")
         try:
             with list_file.open("w", encoding="utf-8") as handle:
                 for file_path in input_files:
-                    handle.write(f"file '{Path(file_path).as_posix()}'\n")
+                    handle.write(f"file '{Path(file_path).resolve().as_posix()}'\n")
 
             codec_args = []
             fmt = format.lower()
@@ -223,6 +249,12 @@ class AudioMerger:
                 codec_args = ["-c:a", "pcm_s16le"]
             else:
                 codec_args = ["-c:a", "aac"]
+                target_bitrate = self.bitrate_kbps or 128
+                codec_args += ["-b:a", f"{target_bitrate}k"]
+
+            has_metadata = bool(title or artist or album or chapters)
+            if has_metadata:
+                self._write_ffmetadata(metadata_file, input_files, title, artist, album, chapters)
 
             cmd = [
                 ffmpeg_path,
@@ -235,10 +267,38 @@ class AudioMerger:
                 "0",
                 "-i",
                 str(list_file),
-                *codec_args,
-                "-y",
-                str(output_path),
             ]
+
+            metadata_index = None
+            if has_metadata:
+                metadata_index = 1
+                cmd.extend(["-f", "ffmetadata", "-i", str(metadata_file)])
+
+            cover_index = None
+            if cover_path:
+                resolved_cover = Path(cover_path)
+                if resolved_cover.exists():
+                    cover_index = 2 if has_metadata else 1
+                    cmd.extend(["-i", str(resolved_cover)])
+
+            if metadata_index is not None:
+                cmd.extend(["-map_metadata", str(metadata_index)])
+
+            cmd.extend(codec_args)
+            if fmt == "m4b":
+                cmd.extend(["-f", "mp4"])
+            elif fmt == "m4a":
+                cmd.extend(["-f", "ipod"])
+
+            if cover_index is not None and fmt in {"m4a", "m4b"}:
+                cmd.extend([
+                    "-map", "0:a",
+                    "-map", f"{cover_index}:v",
+                    "-c:v", "mjpeg",
+                    "-disposition:v:0", "attached_pic",
+                ])
+
+            cmd.extend(["-y", str(output_path)])
 
             logging.info(f"Merging with ffmpeg concat: {output_path}")
             if progress_callback:
@@ -247,7 +307,6 @@ class AudioMerger:
                 except Exception:
                     pass
 
-            import subprocess
             result = subprocess.run(cmd, capture_output=True, text=True)
             if result.returncode != 0:
                 logging.error("ffmpeg concat failed: %s", result.stderr.strip())
@@ -267,6 +326,66 @@ class AudioMerger:
                     list_file.unlink()
             except Exception:
                 pass
+            try:
+                if metadata_file.exists():
+                    metadata_file.unlink()
+            except Exception:
+                pass
+
+    def _write_ffmetadata(
+        self,
+        metadata_path: Path,
+        input_files: List[str],
+        title: Optional[str],
+        artist: Optional[str],
+        album: Optional[str],
+        chapters: Optional[List[Dict[str, str]]],
+    ) -> None:
+        def sanitize(value: Optional[str]) -> str:
+            return str(value or "").replace("\n", " ").replace("\r", " ").strip()
+
+        chapter_entries = chapters or []
+        durations_ms = [self._probe_duration_ms(path) for path in input_files]
+        lines = [";FFMETADATA1"]
+        if title:
+            lines.append(f"title={sanitize(title)}")
+        if artist:
+            lines.append(f"artist={sanitize(artist)}")
+        if album:
+            lines.append(f"album={sanitize(album)}")
+        lines.append("")
+
+        if chapter_entries and len(chapter_entries) == len(input_files):
+            start_ms = 0
+            for chapter, duration_ms in zip(chapter_entries, durations_ms):
+                end_ms = start_ms + max(1, duration_ms)
+                chapter_title = sanitize(chapter.get("title") or "Chapter")
+                lines.extend([
+                    "[CHAPTER]",
+                    "TIMEBASE=1/1000",
+                    f"START={start_ms}",
+                    f"END={end_ms}",
+                    f"title={chapter_title}",
+                    "",
+                ])
+                start_ms = end_ms
+
+        metadata_path.write_text("\n".join(lines), encoding="utf-8")
+
+    def _probe_duration_ms(self, file_path: str) -> int:
+        try:
+            info = sf.info(str(file_path))
+            if info.samplerate and info.frames:
+                return max(1, int((float(info.frames) / float(info.samplerate)) * 1000))
+        except Exception:
+            pass
+        if AudioSegment is None:
+            return 1
+        try:
+            audio = AudioSegment.from_file(file_path)
+            return max(1, len(audio))
+        except Exception:
+            return 1
         
     def merge_numpy_arrays(
         self,
@@ -317,6 +436,8 @@ class AudioMerger:
             bitrate: Bitrate for compressed formats
         """
         logging.info(f"Converting {input_path} to {format}")
+        if AudioSegment is None:
+            raise RuntimeError("pydub is required for format conversion")
         
         audio = AudioSegment.from_file(input_path)
         audio.export(
@@ -337,6 +458,8 @@ class AudioMerger:
         Returns:
             Duration in seconds
         """
+        if AudioSegment is None:
+            raise RuntimeError("pydub is required to inspect audio duration")
         audio = AudioSegment.from_file(file_path)
         return len(audio) / 1000.0
         
@@ -354,6 +477,8 @@ class AudioMerger:
             output_path: Output file path
             target_dBFS: Target loudness in dBFS
         """
+        if AudioSegment is None:
+            raise RuntimeError("pydub is required for audio normalization")
         logging.info(f"Normalizing audio to {target_dBFS} dBFS")
         
         audio = AudioSegment.from_file(input_path)

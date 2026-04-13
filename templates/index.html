@@ -90,6 +90,7 @@
                         <span class="upload-hint">Supports: TXT, PDF, Word (.doc/.docx), RTF, EPUB, ODT, Markdown, HTML</span>
                         <span id="document-upload-status" class="upload-status"></span>
                     </div>
+                    <div id="document-preview" class="document-preview hidden"></div>
                     <div class="gemini-section gemini-section-inline">
                         <div class="gemini-preset-control">
                             <div class="gemini-preset-row">
@@ -223,6 +224,15 @@
                                                     <option value="mp3">MP3</option>
                                                     <option value="wav">WAV</option>
                                                     <option value="ogg">OGG</option>
+                                                    <option value="m4a">M4A</option>
+                                                    <option value="m4b">M4B Audiobook</option>
+                                                </select>
+                                            </div>
+                                            <div class="compact-field" id="job-export-preset-wrapper">
+                                                <label for="job-export-preset">Export Layout</label>
+                                                <select id="job-export-preset" class="select-compact">
+                                                    <option value="none">Standard</option>
+                                                    <option value="audiobookshelf">Audiobookshelf</option>
                                                 </select>
                                             </div>
                                             <div class="compact-field bitrate-field" id="job-output-bitrate-wrapper">
@@ -650,6 +660,15 @@
                                     <option value="mp3">MP3</option>
                                     <option value="wav">WAV</option>
                                     <option value="ogg">OGG</option>
+                                    <option value="m4a">M4A</option>
+                                    <option value="m4b">M4B Audiobook</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="settings-export-preset">Export Layout</label>
+                                <select id="settings-export-preset">
+                                    <option value="none">Standard</option>
+                                    <option value="audiobookshelf">Audiobookshelf</option>
                                 </select>
                             </div>
                             <div class="form-group">

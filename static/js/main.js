@@ -84,7 +84,7 @@ const HELP_TOPICS = {
     'audio-library': {
         title: 'Audio Library',
         body: `
-            <p>Your saved jobs live here. Each entry shows the engine, size, and format (MP3/WAV).</p>
+            <p>Your saved jobs live here. Each entry shows the engine, size, and format (MP3/WAV/OGG/M4A/M4B).</p>
             <ul>
                 <li><strong>Stacks:</strong> Click an item to expand the player.</li>
                 <li><strong>Actions:</strong> Download, review chunks, or delete.</li>
@@ -191,7 +191,7 @@ const HELP_TOPICS = {
             <p>These defaults apply when the app starts and when creating new jobs.</p>
             <ul>
                 <li><strong>Default Engine:</strong> Sets the initial TTS engine for new jobs.</li>
-                <li><strong>File Format:</strong> MP3, WAV, or OGG for final output.</li>
+                <li><strong>File Format:</strong> MP3, WAV, OGG, M4A, or M4B for final output.</li>
                 <li><strong>MP3 Bitrate:</strong> Higher values mean larger files and higher quality.</li>
             </ul>
         `
@@ -960,12 +960,16 @@ function preloadGenerationControls() {
             runtimeSettings = settings;
             setAvailableGeminiPresets(settings.gemini_prompt_presets || []);
             const formatSelect = document.getElementById('job-output-format');
+            const exportPresetSelect = document.getElementById('job-export-preset');
             const bitrateSelect = document.getElementById('job-output-bitrate');
             if (formatSelect && settings.output_format) {
                 formatSelect.value = settings.output_format;
                 handleOutputFormatChange(formatSelect.value);
                 refreshGlobalChatterboxPreviewButton();
 }
+            if (exportPresetSelect) {
+                exportPresetSelect.value = settings.export_preset || 'none';
+            }
             if (bitrateSelect && settings.output_bitrate_kbps) {
                 bitrateSelect.value = String(settings.output_bitrate_kbps);
             }
@@ -990,6 +994,36 @@ function handleOutputFormatChange(value) {
     const isMp3 = value === 'mp3';
     bitrateSelect.disabled = !isMp3;
     bitrateSelect.parentElement?.classList.toggle('disabled', !isMp3);
+}
+
+function renderDocumentPreview(metadata) {
+    const previewEl = document.getElementById('document-preview');
+    if (!previewEl) return;
+
+    const title = metadata?.title || '';
+    const author = metadata?.author || '';
+    const language = metadata?.language || '';
+    const sections = metadata?.section_count || 0;
+    const cover = metadata?.cover_base64 || '';
+
+    if (!title && !author && !cover) {
+        previewEl.innerHTML = '';
+        previewEl.classList.add('hidden');
+        return;
+    }
+
+    const coverHtml = cover
+        ? `<img class="document-preview-cover" src="data:${metadata.cover_media_type || 'image/jpeg'};base64,${cover}" alt="Book cover">`
+        : '';
+    const detailParts = [author, language, sections ? `${sections} sections` : ''].filter(Boolean);
+    previewEl.innerHTML = `
+        ${coverHtml}
+        <div class="document-preview-meta">
+            <div class="document-preview-title">${escapeHtml(title || 'Loaded document')}</div>
+            <div class="document-preview-details">${escapeHtml(detailParts.join(' • '))}</div>
+        </div>
+    `;
+    previewEl.classList.remove('hidden');
 }
 
 function applyEngineDefaults(settings) {
@@ -1626,6 +1660,7 @@ let activeSpeakerRow = null;
 let pendingProjectLoad = null;
 let activeProjectId = null;
 let latestGeminiBookTitle = '';
+let latestSourceMetadata = null;
 const ANALYZE_DEBOUNCE_MS = 800;
 const VOICES_EVENT_NAME = window.VOICES_UPDATED_EVENT || 'voices:updated';
 const DEFAULT_FX_STATE = Object.freeze({
@@ -4178,7 +4213,9 @@ function getProjectState() {
         full_story: document.getElementById('full-story-checkbox')?.checked || false,
         custom_heading: getCustomHeadingList(),
         book_title: latestGeminiBookTitle,
+        source_metadata: latestSourceMetadata,
         output_format: document.getElementById('job-output-format')?.value || 'mp3',
+        export_preset: document.getElementById('job-export-preset')?.value || 'none',
         output_bitrate: document.getElementById('job-output-bitrate')?.value || '128',
         gemini_prompt: document.getElementById('gemini-prompt')?.value || '',
         gemini_preset: document.getElementById('gemini-preset-select')?.value || '',
@@ -4277,7 +4314,12 @@ async function applyProjectState(project) {
         projectNameInput.value = project.name;
     }
     const formatSelect = document.getElementById('job-output-format');
-    if (formatSelect) formatSelect.value = project.output_format || 'mp3';
+    if (formatSelect) {
+        formatSelect.value = project.output_format || 'mp3';
+        handleOutputFormatChange(formatSelect.value);
+    }
+    const exportPresetSelect = document.getElementById('job-export-preset');
+    if (exportPresetSelect) exportPresetSelect.value = project.export_preset || runtimeSettings?.export_preset || 'none';
     const bitrateSelect = document.getElementById('job-output-bitrate');
     if (bitrateSelect) bitrateSelect.value = project.output_bitrate || '128';
     const geminiPrompt = document.getElementById('gemini-prompt');
@@ -4285,6 +4327,8 @@ async function applyProjectState(project) {
     const geminiPreset = document.getElementById('gemini-preset-select');
     if (geminiPreset) geminiPreset.value = project.gemini_preset || '';
     latestGeminiBookTitle = project.book_title || '';
+    latestSourceMetadata = project.source_metadata || null;
+    renderDocumentPreview(latestSourceMetadata);
 
     Object.keys(voiceFxState).forEach(key => delete voiceFxState[key]);
     Object.assign(voiceFxState, project.fx_state || {});
@@ -4724,6 +4768,7 @@ async function generateAudio() {
     const customHeading = getCustomHeadingList();
     const generateFullStory = splitByChapter && (document.getElementById('full-story-checkbox')?.checked || false);
     const outputFormat = document.getElementById('job-output-format')?.value || undefined;
+    const exportPreset = document.getElementById('job-export-preset')?.value || undefined;
     const outputBitrate = document.getElementById('job-output-bitrate')?.value || undefined;
 
     const selectedEngine = getSelectedJobEngine() || runtimeSettings?.tts_engine;
@@ -4748,6 +4793,12 @@ async function generateAudio() {
     }
     if (outputFormat) {
         payload.output_format = outputFormat;
+    }
+    if (exportPreset) {
+        payload.export_preset = exportPreset;
+    }
+    if (latestSourceMetadata && (latestSourceMetadata.title || latestSourceMetadata.author)) {
+        payload.source_metadata = latestSourceMetadata;
     }
     if (outputFormat === 'mp3' && outputBitrate) {
         payload.output_bitrate_kbps = parseInt(outputBitrate, 10);
@@ -5632,6 +5683,9 @@ function initDocumentUpload() {
             return;
         }
         textarea.value = '';
+        latestGeminiBookTitle = '';
+        latestSourceMetadata = null;
+        renderDocumentPreview(null);
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
         if (statusEl) {
             statusEl.textContent = '';
@@ -5703,6 +5757,7 @@ async function handleMultipleDocuments(files, statusEl, textarea) {
     let totalWords = 0;
     let successCount = 0;
     let errors = [];
+    latestSourceMetadata = validFiles.length === 1 ? null : null;
 
     for (const file of validFiles) {
         try {
@@ -5714,6 +5769,15 @@ async function handleMultipleDocuments(files, statusEl, textarea) {
                     textarea.value = existingText + '\n\n' + result.text;
                 } else {
                     textarea.value = result.text;
+                }
+                if (validFiles.length === 1) {
+                    latestSourceMetadata = result.metadata || null;
+                    if (result.metadata?.title) {
+                        latestGeminiBookTitle = result.metadata.title;
+                    }
+                    renderDocumentPreview(latestSourceMetadata);
+                } else {
+                    renderDocumentPreview(null);
                 }
                 totalWords += result.word_count;
                 successCount++;

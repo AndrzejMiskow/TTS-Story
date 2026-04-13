@@ -102,10 +102,15 @@ class ChatterboxTurboLocalEngine(TtsEngineBase):
         logger.info("Downloading Chatterbox Turbo model from HuggingFace (token=%s)", 
                     "env" if os.getenv("HF_TOKEN") else "public")
         
+        model_cache_dir = Path("data") / "models" / "chatterbox-turbo"
+        model_cache_dir.mkdir(parents=True, exist_ok=True)
+
         local_path = snapshot_download(
             repo_id=REPO_ID,
             token=token,
-            allow_patterns=["*.safetensors", "*.json", "*.txt", "*.pt", "*.model"]
+            allow_patterns=["*.safetensors", "*.json", "*.txt", "*.pt", "*.model"],
+            local_dir=model_cache_dir,
+            local_dir_use_symlinks=False,
         )
         
         logger.info("Model downloaded to: %s", local_path)
